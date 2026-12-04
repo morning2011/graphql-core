@@ -202,7 +202,10 @@ from .utilities import (
     TypeInfo,
     TypeInfoVisitor,
     # Coerce a Python value to a GraphQL type, or produce errors.
+    InputCoercionDiagnostic,
+    InputCoercionResult,
     coerce_input_value,
+    coerce_input_value_with_diagnostics,
     # Concatenates multiple ASTs together.
     concat_ast,
     # Separate an AST into an AST per Operation.
@@ -760,7 +763,10 @@ __all__ = [
     "ast_from_value",
     "ast_to_dict",
     "TypeInfo",
+    "InputCoercionDiagnostic",
+    "InputCoercionResult",
     "coerce_input_value",
+    "coerce_input_value_with_diagnostics",
     "concat_ast",
     "separate_operations",
     "strip_ignored_characters",

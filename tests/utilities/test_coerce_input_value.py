@@ -1,3 +1,4 @@
+from json import dumps, loads
 from math import nan
 from typing import Any, List, NamedTuple, Union
 
@@ -5,6 +6,13 @@ from pytest import raises
 
 from graphql.error import GraphQLError
 from graphql.pyutils import Undefined
+from graphql.utilities.coerce_input_value import (
+    INVALID_VALUE,
+    MISSING_REQUIRED_FIELD,
+    NON_NULL_VIOLATION,
+    NOT_A_MAPPING,
+    UNKNOWN_FIELD,
+)
 from graphql.type import (
     GraphQLEnumType,
     GraphQLFloat,
@@ -16,7 +24,11 @@ from graphql.type import (
     GraphQLNonNull,
     GraphQLScalarType,
 )
-from graphql.utilities import coerce_input_value
+from graphql.utilities import (
+    InputCoercionDiagnostic,
+    coerce_input_value,
+    coerce_input_value_with_diagnostics,
+)
 
 
 class CoercedValueError(NamedTuple):
@@ -377,3 +389,135 @@ def describe_coerce_input_value():
                 "Invalid value None at 'value[0]':"
                 " Expected non-nullable type 'Int!' not to be None."
             )
+
+    def describe_coerce_input_value_with_diagnostics():
+        TestInputObject = GraphQLInputObjectType(
+            "TestInputObject",
+            {
+                "foo": GraphQLInputField(GraphQLNonNull(GraphQLInt)),
+                "bar": GraphQLInputField(GraphQLInt),
+            },
+        )
+
+        def returns_result_without_diagnostics_for_valid_input():
+            result = coerce_input_value_with_diagnostics(
+                {"foo": 123, "bar": None}, TestInputObject
+            )
+            assert result.is_valid
+            assert result.diagnostics == []
+            assert result.value == {"foo": 123, "bar": None}
+
+        def collects_a_diagnostic_for_an_invalid_leaf_value():
+            result = coerce_input_value_with_diagnostics({"foo": nan}, TestInputObject)
+            assert not result.is_valid
+            assert result.diagnostics == [
+                InputCoercionDiagnostic(
+                    code=INVALID_VALUE,
+                    path=["foo"],
+                    value=nan,
+                    message="Int cannot represent non-integer value: nan",
+                )
+            ]
+
+        def collects_multiple_leaf_diagnostics_without_overwriting():
+            result = coerce_input_value_with_diagnostics(
+                {"foo": "abc", "bar": "def"}, TestInputObject
+            )
+            assert [(d.code, d.path, d.value) for d in result.diagnostics] == [
+                (INVALID_VALUE, ["foo"], "abc"),
+                (INVALID_VALUE, ["bar"], "def"),
+            ]
+
+        def preserves_nested_paths_and_list_positions():
+            test_type = GraphQLInputObjectType(
+                "TestNestedInputObject",
+                {
+                    "items": GraphQLInputField(
+                        GraphQLList(GraphQLNonNull(TestInputObject))
+                    ),
+                },
+            )
+            result = coerce_input_value_with_diagnostics(
+                {"items": [{"foo": 1}, {"foo": "bad"}, {"bar": 2}]}, test_type
+            )
+            assert [(d.code, d.path, d.value) for d in result.diagnostics] == [
+                (
+                    INVALID_VALUE,
+                    ["items", 1, "foo"],
+                    "bad",
+                ),
+                (
+                    MISSING_REQUIRED_FIELD,
+                    ["items", 2],
+                    {"bar": 2},
+                ),
+            ]
+            assert [d.message for d in result.diagnostics] == [
+                "Int cannot represent non-integer value: 'bad'",
+                "Field 'foo' of required type 'Int!' was not provided.",
+            ]
+
+        def diagnoses_unknown_and_missing_required_fields():
+            result = coerce_input_value_with_diagnostics(
+                {"unknownField": 123}, TestInputObject
+            )
+            assert [(d.code, d.path, d.value) for d in result.diagnostics] == [
+                (MISSING_REQUIRED_FIELD, [], {"unknownField": 123}),
+                (UNKNOWN_FIELD, [], {"unknownField": 123}),
+            ]
+            assert [d.message for d in result.diagnostics] == [
+                "Field 'foo' of required type 'Int!' was not provided.",
+                "Field 'unknownField' is not defined by type 'TestInputObject'.",
+            ]
+
+        def diagnoses_non_mapping_and_non_null_values():
+            result = coerce_input_value_with_diagnostics(123, TestInputObject)
+            assert [(d.code, d.path, d.value) for d in result.diagnostics] == [
+                (NOT_A_MAPPING, [], 123)
+            ]
+
+            result = coerce_input_value_with_diagnostics(
+                None, GraphQLNonNull(TestInputObject)
+            )
+            assert [(d.code, d.path, d.value) for d in result.diagnostics] == [
+                (NON_NULL_VIOLATION, [], None)
+            ]
+
+        def keeps_single_value_list_promotion():
+            result = coerce_input_value_with_diagnostics(
+                42, GraphQLList(GraphQLInt)
+            )
+            assert result.is_valid
+            assert result.value == [42]
+
+            result = coerce_input_value_with_diagnostics(
+                {"foo": 1}, GraphQLList(TestInputObject)
+            )
+            assert result.is_valid
+            assert result.value == [{"foo": 1}]
+
+        def diagnostics_are_serializable_and_round_trippable():
+            result = coerce_input_value_with_diagnostics(
+                {"foo": "abc", "bart": 1}, TestInputObject
+            )
+            dicts = [d.to_dict() for d in result.diagnostics]
+            assert dicts == [
+                {
+                    "code": INVALID_VALUE,
+                    "path": ["foo"],
+                    "value": "abc",
+                    "message": "Int cannot represent non-integer value: 'abc'",
+                },
+                {
+                    "code": UNKNOWN_FIELD,
+                    "path": [],
+                    "value": {"foo": "abc", "bart": 1},
+                    "message": "Field 'bart' is not defined by type"
+                    " 'TestInputObject'. Did you mean 'bar'?",
+                },
+            ]
+            # round-trips through JSON without losing information
+            assert [
+                InputCoercionDiagnostic.from_dict(d) for d in loads(dumps(dicts))
+            ] == list(result.diagnostics)
+            assert "diagnostics" in result.to_dict()
