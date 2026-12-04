@@ -439,6 +439,11 @@ from .execution import (
     # Middleware
     Middleware,
     MiddlewareManager,
+    # Field timing sampling
+    FieldTimingSample,
+    FieldTimingSampler,
+    TimingSampler,
+    on_field_timing,
 )
 
 # The primary entry point into fulfilling a GraphQL request.
@@ -691,6 +696,10 @@ __all__ = [
     "FormattedExecutionResult",
     "Middleware",
     "MiddlewareManager",
+    "FieldTimingSample",
+    "FieldTimingSampler",
+    "TimingSampler",
+    "on_field_timing",
     "subscribe",
     "create_source_event_stream",
     "MapAsyncIterator",

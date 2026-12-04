@@ -11,8 +11,12 @@ from .execute import (
     default_type_resolver,
     ExecutionContext,
     ExecutionResult,
+    FieldTimingSample,
+    FieldTimingSampler,
     FormattedExecutionResult,
     Middleware,
+    TimingSampler,
+    on_field_timing,
 )
 from .map_async_iterator import MapAsyncIterator
 from .subscribe import subscribe, create_source_event_stream
@@ -28,11 +32,15 @@ __all__ = [
     "subscribe",
     "ExecutionContext",
     "ExecutionResult",
+    "FieldTimingSample",
+    "FieldTimingSampler",
     "FormattedExecutionResult",
     "MapAsyncIterator",
     "Middleware",
     "MiddlewareManager",
+    "TimingSampler",
     "get_argument_values",
     "get_directive_values",
     "get_variable_values",
+    "on_field_timing",
 ]

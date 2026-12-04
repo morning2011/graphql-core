@@ -12,6 +12,7 @@ queries against that type schema.
    queries
    sdl
    methods
+   sampling
    introspection
    parser
    extension

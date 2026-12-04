@@ -29,8 +29,21 @@ Execution
 .. autoclass:: MapAsyncIterator
 
 .. autoclass:: Middleware
+   :no-inherited-members:
 
 .. autoclass:: MiddlewareManager
+
+Field timing sampling
+---------------------
+
+.. autoclass:: FieldTimingSample
+   :no-inherited-members:
+
+.. autoclass:: FieldTimingSampler
+
+.. autodata:: TimingSampler
+
+.. autofunction:: on_field_timing
 
 .. autofunction:: get_directive_values
 

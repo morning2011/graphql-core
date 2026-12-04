@@ -3,7 +3,13 @@ from inspect import isawaitable
 from typing import Any, Callable, Dict, Optional, Type, Union
 
 from .error import GraphQLError
-from .execution import ExecutionContext, ExecutionResult, Middleware, execute
+from .execution import (
+    ExecutionContext,
+    ExecutionResult,
+    Middleware,
+    TimingSampler,
+    execute,
+)
 from .language import Source, parse
 from .pyutils import AwaitableOrValue
 from .type import (
@@ -28,6 +34,7 @@ async def graphql(
     middleware: Optional[Middleware] = None,
     execution_context_class: Optional[Type[ExecutionContext]] = None,
     is_awaitable: Optional[Callable[[Any], bool]] = None,
+    timing_sampler: Optional[TimingSampler] = None,
 ) -> ExecutionResult:
     """Execute a GraphQL operation asynchronously.
 
@@ -73,6 +80,10 @@ async def graphql(
       The execution context class to use to build the context
     :arg is_awaitable:
       The predicate to be used for checking whether values are awaitable
+    :arg timing_sampler:
+      An optional callback or :class:`~graphql.execution.FieldTimingSampler`
+      object that collects a timing sample for each resolved field, bound to
+      the field's response path.
     """
     # Always return asynchronously for a consistent API.
     result = graphql_impl(
@@ -87,6 +98,7 @@ async def graphql(
         middleware,
         execution_context_class,
         is_awaitable,
+        timing_sampler,
     )
 
     if isawaitable(result):
@@ -112,6 +124,7 @@ def graphql_sync(
     middleware: Optional[Middleware] = None,
     execution_context_class: Optional[Type[ExecutionContext]] = None,
     check_sync: bool = False,
+    timing_sampler: Optional[TimingSampler] = None,
 ) -> ExecutionResult:
     """Execute a GraphQL operation synchronously.
 
@@ -139,6 +152,7 @@ def graphql_sync(
         middleware,
         execution_context_class,
         is_awaitable,
+        timing_sampler,
     )
 
     # Assert that the execution was synchronous.
@@ -161,6 +175,7 @@ def graphql_impl(
     middleware: Optional[Middleware],
     execution_context_class: Optional[Type[ExecutionContext]],
     is_awaitable: Optional[Callable[[Any], bool]],
+    timing_sampler: Optional[TimingSampler] = None,
 ) -> AwaitableOrValue[ExecutionResult]:
     """Execute a query, return asynchronously only if necessary."""
     # Validate Schema
@@ -195,4 +210,5 @@ def graphql_impl(
         middleware,
         execution_context_class,
         is_awaitable,
+        timing_sampler,
     )

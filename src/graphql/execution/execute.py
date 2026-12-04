@@ -1,6 +1,7 @@
 from asyncio import ensure_future, gather
 from collections.abc import Mapping
 from inspect import isawaitable
+from time import perf_counter
 from typing import (
     Any,
     AsyncIterable,
@@ -63,6 +64,13 @@ from ..type import (
 )
 from .collect_fields import collect_fields, collect_sub_fields
 from .middleware import MiddlewareManager
+from .sampling import (
+    FieldTimingSample,
+    FieldTimingSampler,
+    TimingSampler,
+    coerce_timing_sampler,
+    on_field_timing,
+)
 from .values import get_argument_values, get_variable_values
 
 __all__ = [
@@ -76,6 +84,10 @@ __all__ = [
     "ExecutionContext",
     "FormattedExecutionResult",
     "Middleware",
+    "FieldTimingSample",
+    "FieldTimingSampler",
+    "TimingSampler",
+    "on_field_timing",
 ]
 
 
@@ -191,6 +203,7 @@ class ExecutionContext:
     subscribe_field_resolver: GraphQLFieldResolver
     errors: List[GraphQLError]
     middleware_manager: Optional[MiddlewareManager]
+    timing_sampler: Optional[FieldTimingSampler]
 
     is_awaitable = staticmethod(default_is_awaitable)
 
@@ -208,6 +221,7 @@ class ExecutionContext:
         errors: List[GraphQLError],
         middleware_manager: Optional[MiddlewareManager],
         is_awaitable: Optional[Callable[[Any], bool]],
+        timing_sampler: Optional[FieldTimingSampler] = None,
     ) -> None:
         self.schema = schema
         self.fragments = fragments
@@ -222,6 +236,7 @@ class ExecutionContext:
         self.middleware_manager = middleware_manager
         if is_awaitable:
             self.is_awaitable = is_awaitable  # type: ignore
+        self.timing_sampler = timing_sampler
         self._subfields_cache: Dict[Tuple, Dict[str, List[FieldNode]]] = {}
 
     @classmethod
@@ -238,6 +253,7 @@ class ExecutionContext:
         subscribe_field_resolver: Optional[GraphQLFieldResolver] = None,
         middleware: Optional[Middleware] = None,
         is_awaitable: Optional[Callable[[Any], bool]] = None,
+        timing_sampler: Optional[TimingSampler] = None,
     ) -> Union[List[GraphQLError], "ExecutionContext"]:
         """Build an execution context
 
@@ -307,6 +323,7 @@ class ExecutionContext:
             [],
             middleware_manager,
             is_awaitable,
+            coerce_timing_sampler(timing_sampler),
         )
 
     @staticmethod
@@ -511,6 +528,10 @@ class ExecutionContext:
 
         info = self.build_resolve_info(field_def, field_nodes, parent_type, path)
 
+        timing_sampler = self.timing_sampler
+        field_name = info.field_name
+        parent_type_name = parent_type.name
+
         # Get the resolve function, regardless of if its result is normal or abrupt
         # (error).
         try:
@@ -518,26 +539,107 @@ class ExecutionContext:
             # variables scope to fulfill any variable references.
             args = get_argument_values(field_def, field_nodes[0], self.variable_values)
 
-            # Note that contrary to the JavaScript implementation, we pass the context
-            # value as part of the resolve info.
-            result = resolve_fn(source, info, **args)
+            if timing_sampler is not None:
+                # The sampler is driven by the execution engine rather than by
+                # wrapping the resolver, so it is bound to the field's response
+                # path. Synchronous results, awaitable results and exceptions all
+                # run through the same sampling calls below. It measures the
+                # resolver call itself up to the point its value is available;
+                # completing the value afterwards is timed against the nested
+                # fields it triggers, which each get their own sample.
+                timing_sampler.on_field_start(path, field_name, parent_type_name)
+                start = perf_counter()
+                try:
+                    result = resolve_fn(source, info, **args)
+                except BaseException as raw_error:
+                    timing_sampler.on_field_end(
+                        path,
+                        field_name,
+                        parent_type_name,
+                        start,
+                        perf_counter(),
+                        raw_error,
+                    )
+                    raise
 
-            if self.is_awaitable(result):
-                # noinspection PyShadowingNames
-                async def await_result() -> Any:
-                    try:
-                        completed = self.complete_value(
-                            return_type, field_nodes, info, path, await result
-                        )
-                        if self.is_awaitable(completed):
-                            return await completed
-                        return completed
-                    except Exception as raw_error:
-                        error = located_error(raw_error, field_nodes, path.as_list())
-                        self.handle_field_error(error, return_type)
-                        return None
+                if self.is_awaitable(result):
+                    # noinspection PyShadowingNames
+                    async def await_result() -> Any:
+                        ended = False
+                        # Keep the timer running until the awaitable result has
+                        # actually resolved; only then complete the value, so
+                        # that errors raised by nested fields are not attributed
+                        # to this resolver's sample.
+                        try:
+                            resolved = await result
+                            timing_sampler.on_field_end(
+                                path,
+                                field_name,
+                                parent_type_name,
+                                start,
+                                perf_counter(),
+                                None,
+                            )
+                            ended = True
+                            completed = self.complete_value(
+                                return_type,
+                                field_nodes,
+                                info,
+                                path,
+                                resolved,
+                            )
+                            if self.is_awaitable(completed):
+                                return await completed
+                            return completed
+                        except Exception as raw_error:
+                            if not ended:
+                                timing_sampler.on_field_end(
+                                    path,
+                                    field_name,
+                                    parent_type_name,
+                                    start,
+                                    perf_counter(),
+                                    raw_error,
+                                )
+                            error = located_error(
+                                raw_error, field_nodes, path.as_list()
+                            )
+                            self.handle_field_error(error, return_type)
+                            return None
 
-                return await_result()
+                    return await_result()
+
+                timing_sampler.on_field_end(
+                    path,
+                    field_name,
+                    parent_type_name,
+                    start,
+                    perf_counter(),
+                    None,
+                )
+            else:
+                # Note that contrary to the JavaScript implementation, we pass
+                # the context value as part of the resolve info.
+                result = resolve_fn(source, info, **args)
+
+                if self.is_awaitable(result):
+                    # noinspection PyShadowingNames
+                    async def await_result() -> Any:
+                        try:
+                            completed = self.complete_value(
+                                return_type, field_nodes, info, path, await result
+                            )
+                            if self.is_awaitable(completed):
+                                return await completed
+                            return completed
+                        except Exception as raw_error:
+                            error = located_error(
+                                raw_error, field_nodes, path.as_list()
+                            )
+                            self.handle_field_error(error, return_type)
+                            return None
+
+                    return await_result()
 
             completed = self.complete_value(
                 return_type, field_nodes, info, path, result
@@ -977,6 +1079,7 @@ def execute(
     middleware: Optional[Middleware] = None,
     execution_context_class: Optional[Type["ExecutionContext"]] = None,
     is_awaitable: Optional[Callable[[Any], bool]] = None,
+    timing_sampler: Optional[TimingSampler] = None,
 ) -> AwaitableOrValue[ExecutionResult]:
     """Execute a GraphQL operation.
 
@@ -1008,6 +1111,7 @@ def execute(
         subscribe_field_resolver,
         middleware,
         is_awaitable,
+        timing_sampler,
     )
 
     # Return early errors if execution context failed.
@@ -1065,6 +1169,7 @@ def execute_sync(
     middleware: Optional[Middleware] = None,
     execution_context_class: Optional[Type["ExecutionContext"]] = None,
     check_sync: bool = False,
+    timing_sampler: Optional[TimingSampler] = None,
 ) -> ExecutionResult:
     """Execute a GraphQL operation synchronously.
 
@@ -1094,6 +1199,7 @@ def execute_sync(
         middleware,
         execution_context_class,
         is_awaitable,
+        timing_sampler,
     )
 
     # Assert that the execution was synchronous.
