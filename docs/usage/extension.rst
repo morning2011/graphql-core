@@ -48,3 +48,57 @@ This query will give the following result::
         data={'human': {'lastName': 'Skywalker', 'homePlanet': 'Tatooine'}},
         errors=None)
 
+Reading the impact of an extension
+----------------------------------
+
+:func:`extend_schema` builds an isolated copy of the schema: the original
+schema and all objects reachable from it remain unchanged, while the extended
+schema contains fresh objects for the types and directives that carry the
+extension (and, because a schema is a graph of references, for all
+user-defined types).  You can safely keep using the original schema while
+working with the extended one, and several independent extensions of the same
+original schema never interfere with each other.
+
+If a caller needs to know *what* an extension changed, use
+:func:`extend_schema_with_impact` instead.  It returns a
+:class:`~graphql.utilities.SchemaExtensionImpact` whose ``schema`` attribute
+is the extended schema and whose two lists ``added`` and ``rebuilt`` enumerate
+the new results introduced by the document and the existing results that
+were rebuilt as copies::
+
+    from graphql import extend_schema_with_impact, parse
+
+    impact = extend_schema_with_impact(schema, parse("""
+        extend type Human {
+          lastName: String
+        }
+        type NewType {
+          name: String
+        }
+        """))
+
+    extended_schema = impact.schema
+
+    # Newly defined types and directives:
+    impact.added_types        # (GraphQLObjectType('NewType'),)
+    impact.added_directives   # ()
+
+    # Every newly added member, with its parent type:
+    for change in impact.added_members:
+        print(change.kind, change.parent, change.name)
+        # field_added Human lastName
+        # field_added NewType name
+
+    # Existing types that have fresh copies in the extended schema:
+    impact.rebuilt_type_names  # ('Human', ...)
+
+Each entry in ``added`` and ``rebuilt`` is a
+:class:`~graphql.utilities.SchemaExtensionChange` record with ``kind``
+(a :class:`~graphql.utilities.SchemaExtensionChangeKind`), ``name``,
+``parent`` and ``element`` (the corresponding GraphQL object in the extended
+schema).  The same report can be obtained for a schema produced by plain
+:func:`extend_schema` via :func:`analyze_schema_extension`, or together with
+the schema as a tuple via :func:`extend_schema_and_report`::
+
+    extended_schema, impact = extend_schema_and_report(schema, extension_ast)
+

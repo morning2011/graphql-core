@@ -1,13 +1,17 @@
 from collections import defaultdict
+from enum import Enum
 from typing import (
     Any,
     Callable,
     Collection,
     DefaultDict,
     Dict,
+    Iterator,
     List,
     Mapping,
+    NamedTuple,
     Optional,
+    Tuple,
     Union,
     cast,
 )
@@ -86,8 +90,20 @@ from ..type import (
 from .value_from_ast import value_from_ast
 
 __all__ = [
+    "SchemaExtensionChange",
+    "SchemaExtensionChangeKind",
+    "SchemaExtensionChanges",
+    "SchemaExtensionImpact",
+    "SchemaExtensionReport",
+    "analyze_schema_extension",
     "extend_schema",
+    "extend_schema_and_report",
     "extend_schema_impl",
+    "extend_schema_with_changes",
+    "extend_schema_with_impact",
+    "extend_schema_with_report",
+    "extend_schema_with_diff",
+    "get_schema_extension_impact",
 ]
 
 
@@ -698,3 +714,594 @@ def get_specified_by_url(
 
     specified_by_url = get_directive_values(GraphQLSpecifiedByDirective, node)
     return specified_by_url["url"] if specified_by_url else None
+
+
+# ---------------------------------------------------------------------------
+# Extension impact reporting
+# ---------------------------------------------------------------------------
+#
+# ``extend_schema`` always builds an isolated copy of the schema: the original
+# schema and every object reachable from it are never mutated, while the
+# extended schema contains freshly built objects for all affected (and, due to
+# the graph of references, all user-defined) types and directives.  The code
+# below reads that build result and reports which elements the extension
+# newly introduced and which existing elements were rebuilt as copies.
+
+
+class SchemaExtensionChangeKind(str, Enum):
+    """Kind of a single element affected by a schema extension.
+
+    The enum members are string-valued, so they compare equal to their string
+    value (for example ``kind == "field_added"``).
+    """
+
+    TYPE_ADDED = "type_added"
+    DIRECTIVE_ADDED = "directive_added"
+    FIELD_ADDED = "field_added"
+    INPUT_FIELD_ADDED = "input_field_added"
+    ENUM_VALUE_ADDED = "enum_value_added"
+    INTERFACE_ADDED = "interface_added"
+    UNION_MEMBER_ADDED = "union_member_added"
+    SCHEMA_OPERATION_ADDED = "schema_operation_added"
+    TYPE_REBUILT = "type_rebuilt"
+    DIRECTIVE_REBUILT = "directive_rebuilt"
+    SCHEMA_REBUILT = "schema_rebuilt"
+
+
+_ADDED_CHANGE_KINDS = frozenset(
+    {
+        SchemaExtensionChangeKind.TYPE_ADDED,
+        SchemaExtensionChangeKind.DIRECTIVE_ADDED,
+        SchemaExtensionChangeKind.FIELD_ADDED,
+        SchemaExtensionChangeKind.INPUT_FIELD_ADDED,
+        SchemaExtensionChangeKind.ENUM_VALUE_ADDED,
+        SchemaExtensionChangeKind.INTERFACE_ADDED,
+        SchemaExtensionChangeKind.UNION_MEMBER_ADDED,
+        SchemaExtensionChangeKind.SCHEMA_OPERATION_ADDED,
+    }
+)
+
+_MEMBER_CHANGE_KINDS = frozenset(
+    {
+        SchemaExtensionChangeKind.FIELD_ADDED,
+        SchemaExtensionChangeKind.INPUT_FIELD_ADDED,
+        SchemaExtensionChangeKind.ENUM_VALUE_ADDED,
+        SchemaExtensionChangeKind.INTERFACE_ADDED,
+        SchemaExtensionChangeKind.UNION_MEMBER_ADDED,
+    }
+)
+
+_REBUILT_CHANGE_KINDS = frozenset(
+    {
+        SchemaExtensionChangeKind.TYPE_REBUILT,
+        SchemaExtensionChangeKind.DIRECTIVE_REBUILT,
+        SchemaExtensionChangeKind.SCHEMA_REBUILT,
+    }
+)
+
+
+class SchemaExtensionChange(NamedTuple):
+    """One element that an extension adds or rebuilds.
+
+    Attributes:
+        kind: The kind of change, as a
+            :class:`SchemaExtensionChangeKind` member.
+        name: The name of the affected element.  For member changes this is
+            the field/value/interface/member name; for type and directive
+            changes it is the type or directive name; for schema changes it
+            is the operation name (``"query"``, ``"mutation"``, ...) or
+            ``"schema"``.
+        parent: The name of the owning type for member changes, otherwise
+            ``None``.
+        element: The corresponding GraphQL object found in the extended
+            schema (a :class:`GraphQLNamedType`, :class:`GraphQLDirective`,
+            :class:`GraphQLField`, ... or the extended schema itself).
+    """
+
+    kind: SchemaExtensionChangeKind
+    name: str
+    parent: Optional[str]
+    element: Any
+
+
+class SchemaExtensionImpact:
+    """The impact of extending a schema, ready for callers to read.
+
+    Returned by :func:`extend_schema_with_impact` and
+    :func:`extend_schema_and_report`.  The extended, isolated schema is
+    available as :attr:`schema`; :attr:`added` lists the results newly
+    introduced by the extension document and :attr:`rebuilt` lists the
+    existing results that were reconstructed as fresh objects in the extended
+    schema.
+
+    The original schema passed to the extension is never modified, so callers
+    can keep using it while working with the reported extended schema.
+    """
+
+    __slots__ = ("schema", "changes")
+
+    schema: GraphQLSchema
+    changes: Tuple[SchemaExtensionChange, ...]
+
+    def __init__(
+        self,
+        schema: GraphQLSchema,
+        changes: Collection[SchemaExtensionChange],
+    ) -> None:
+        self.schema = schema
+        self.changes = tuple(changes)
+
+    @property
+    def added(self) -> Tuple[SchemaExtensionChange, ...]:
+        """All change records describing results newly added by the extension."""
+        return tuple(
+            change for change in self.changes if change.kind in _ADDED_CHANGE_KINDS
+        )
+
+    @property
+    def rebuilt(self) -> Tuple[SchemaExtensionChange, ...]:
+        """All change records describing existing results rebuilt as copies."""
+        return tuple(
+            change for change in self.changes if change.kind in _REBUILT_CHANGE_KINDS
+        )
+
+    @property
+    def added_types(self) -> Tuple[GraphQLNamedType, ...]:
+        """The newly defined named types, in document order."""
+        return tuple(
+            cast(GraphQLNamedType, change.element)
+            for change in self.added
+            if change.kind is SchemaExtensionChangeKind.TYPE_ADDED
+        )
+
+    @property
+    def added_directives(self) -> Tuple[GraphQLDirective, ...]:
+        """The newly defined directives, in document order."""
+        return tuple(
+            cast(GraphQLDirective, change.element)
+            for change in self.added
+            if change.kind is SchemaExtensionChangeKind.DIRECTIVE_ADDED
+        )
+
+    @property
+    def added_members(self) -> Tuple[SchemaExtensionChange, ...]:
+        """Records for newly added fields, input fields, enum values,
+        implemented interfaces and union members."""
+        return tuple(
+            change for change in self.added if change.kind in _MEMBER_CHANGE_KINDS
+        )
+
+    @property
+    def rebuilt_types(self) -> Tuple[GraphQLNamedType, ...]:
+        """The original user-defined types that have fresh copies in the
+        extended schema (including types the extension directly targets and
+        types whose references had to be remapped)."""
+        return tuple(
+            cast(GraphQLNamedType, change.element)
+            for change in self.rebuilt
+            if change.kind is SchemaExtensionChangeKind.TYPE_REBUILT
+        )
+
+    @property
+    def rebuilt_directives(self) -> Tuple[GraphQLDirective, ...]:
+        """The original directives that have fresh copies in the extended
+        schema."""
+        return tuple(
+            cast(GraphQLDirective, change.element)
+            for change in self.rebuilt
+            if change.kind is SchemaExtensionChangeKind.DIRECTIVE_REBUILT
+        )
+
+    @property
+    def rebuilt_schema(self) -> bool:
+        """Whether the schema-level definition/operation mapping was rebuilt."""
+        return any(
+            change.kind is SchemaExtensionChangeKind.SCHEMA_REBUILT
+            for change in self.rebuilt
+        )
+
+    @property
+    def added_type_names(self) -> Tuple[str, ...]:
+        """Names of :attr:`added_types`."""
+        return tuple(type_.name for type_ in self.added_types)
+
+    @property
+    def rebuilt_type_names(self) -> Tuple[str, ...]:
+        """Names of :attr:`rebuilt_types`."""
+        return tuple(type_.name for type_ in self.rebuilt_types)
+
+    # Readable aliases matching the "new results / rebuilt results" wording.
+    @property
+    def new_results(self) -> Tuple[SchemaExtensionChange, ...]:
+        """Alias for :attr:`added`."""
+        return self.added
+
+    @property
+    def rebuilt_results(self) -> Tuple[SchemaExtensionChange, ...]:
+        """Alias for :attr:`rebuilt`."""
+        return self.rebuilt
+
+    @property
+    def additions(self) -> Tuple[SchemaExtensionChange, ...]:
+        """Alias for :attr:`added`."""
+        return self.added
+
+    @property
+    def rebuilds(self) -> Tuple[SchemaExtensionChange, ...]:
+        """Alias for :attr:`rebuilt`."""
+        return self.rebuilt
+
+    def changes_of_kind(
+        self, kind: SchemaExtensionChangeKind
+    ) -> Tuple[SchemaExtensionChange, ...]:
+        """Return all change records of the given kind."""
+        return tuple(change for change in self.changes if change.kind is kind)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Return a JSON-friendly description of the extension impact.
+
+        The GraphQL objects themselves are not JSON serializable, so only the
+        kind, name and parent of each change are included.
+        """
+
+        def change_dict(change: SchemaExtensionChange) -> Dict[str, Optional[str]]:
+            return {
+                "kind": change.kind.value,
+                "name": change.name,
+                "parent": change.parent,
+            }
+
+        return {
+            "added": [change_dict(change) for change in self.added],
+            "rebuilt": [change_dict(change) for change in self.rebuilt],
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        """Allow mapping-style access to ``schema``, ``changes``, ``added``
+        and ``rebuilt``."""
+        if key == "schema":
+            return self.schema
+        if key == "changes":
+            return self.changes
+        if key == "added":
+            return self.added
+        if key == "rebuilt":
+            return self.rebuilt
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[Any]:
+        """Allow ``schema, added, rebuilt = impact`` unpacking."""
+        yield self.schema
+        yield self.added
+        yield self.rebuilt
+
+    def __repr__(self) -> str:
+        return (
+            f"{self.__class__.__name__}(added={len(self.added)}, "
+            f"rebuilt={len(self.rebuilt)}, schema={self.schema!r})"
+        )
+
+
+def _append_member_changes(
+    changes: List[SchemaExtensionChange],
+    parent_name: str,
+    new_type: GraphQLNamedType,
+    old_type: Optional[GraphQLNamedType] = None,
+) -> None:
+    """Append records for the members that ``new_type`` adds over ``old_type``.
+
+    When ``old_type`` is ``None``, every member of the newly built type is
+    reported as added.
+    """
+    if is_object_type(new_type) or is_interface_type(new_type):
+        new_composite = cast(
+            Union[GraphQLObjectType, GraphQLInterfaceType], new_type
+        )
+        old_composite = (
+            cast(Union[GraphQLObjectType, GraphQLInterfaceType], old_type)
+            if old_type is not None
+            else None
+        )
+        old_fields = old_composite.fields if old_composite is not None else {}
+        for field_name, field in new_composite.fields.items():
+            if field_name not in old_fields:
+                changes.append(
+                    SchemaExtensionChange(
+                        SchemaExtensionChangeKind.FIELD_ADDED,
+                        field_name,
+                        parent_name,
+                        field,
+                    )
+                )
+        old_interfaces = (
+            {interface.name for interface in old_composite.interfaces}
+            if old_composite is not None
+            else set()
+        )
+        for interface in new_composite.interfaces:
+            if interface.name not in old_interfaces:
+                changes.append(
+                    SchemaExtensionChange(
+                        SchemaExtensionChangeKind.INTERFACE_ADDED,
+                        interface.name,
+                        parent_name,
+                        interface,
+                    )
+                )
+    elif is_enum_type(new_type):
+        new_enum = cast(GraphQLEnumType, new_type)
+        old_enum = cast(GraphQLEnumType, old_type) if old_type is not None else None
+        old_values = old_enum.values if old_enum is not None else {}
+        for value_name, value in new_enum.values.items():
+            if value_name not in old_values:
+                changes.append(
+                    SchemaExtensionChange(
+                        SchemaExtensionChangeKind.ENUM_VALUE_ADDED,
+                        value_name,
+                        parent_name,
+                        value,
+                    )
+                )
+    elif is_input_object_type(new_type):
+        new_input = cast(GraphQLInputObjectType, new_type)
+        old_input = (
+            cast(GraphQLInputObjectType, old_type) if old_type is not None else None
+        )
+        old_fields = old_input.fields if old_input is not None else {}
+        for field_name, field in new_input.fields.items():
+            if field_name not in old_fields:
+                changes.append(
+                    SchemaExtensionChange(
+                        SchemaExtensionChangeKind.INPUT_FIELD_ADDED,
+                        field_name,
+                        parent_name,
+                        field,
+                    )
+                )
+    elif is_union_type(new_type):
+        new_union = cast(GraphQLUnionType, new_type)
+        old_union = cast(GraphQLUnionType, old_type) if old_type is not None else None
+        old_members = (
+            {member.name for member in old_union.types}
+            if old_union is not None
+            else set()
+        )
+        for member in new_union.types:
+            if member.name not in old_members:
+                changes.append(
+                    SchemaExtensionChange(
+                        SchemaExtensionChangeKind.UNION_MEMBER_ADDED,
+                        member.name,
+                        parent_name,
+                        member,
+                    )
+                )
+
+
+def analyze_schema_extension(
+    schema: GraphQLSchema,
+    document_ast: DocumentNode,
+    extended_schema: GraphQLSchema,
+) -> SchemaExtensionImpact:
+    """Analyze an extension that was already performed and report its impact.
+
+    This is the analysis backing :func:`extend_schema_with_impact`; it can
+    also be used with a schema produced by plain :func:`extend_schema` when
+    callers want the impact report after the fact.
+
+    The report compares the original ``schema`` with the ``extended_schema``
+    produced from ``document_ast`` and classifies every result as either
+    newly added or rebuilt.  Neither schema is modified.
+    """
+    type_def_nodes: List[TypeDefinitionNode] = []
+    type_extensions_map: DefaultDict[str, List[TypeExtensionNode]] = defaultdict(list)
+    directive_def_nodes: List[DirectiveDefinitionNode] = []
+    schema_def_node: Optional[SchemaDefinitionNode] = None
+    schema_extension_nodes: List[SchemaExtensionNode] = []
+
+    for definition in document_ast.definitions:
+        if isinstance(definition, SchemaDefinitionNode):
+            schema_def_node = definition
+        elif isinstance(definition, SchemaExtensionNode):
+            schema_extension_nodes.append(definition)
+        elif isinstance(definition, TypeDefinitionNode):
+            type_def_nodes.append(definition)
+        elif isinstance(definition, TypeExtensionNode):
+            type_extensions_map[definition.name.value].append(definition)
+        elif isinstance(definition, DirectiveDefinitionNode):
+            directive_def_nodes.append(definition)
+
+    changes: List[SchemaExtensionChange] = []
+    original_type_map = schema.type_map
+    extended_type_map = extended_schema.type_map
+
+    # Schema-level operation type mappings.  A schema definition/extension in
+    # the document or a changed root operation mapping is a schema rebuild.
+    schema_level_changed = (
+        schema_def_node is not None or bool(schema_extension_nodes)
+    )
+    for operation in OperationType:
+        old_root = schema.get_root_type(operation)
+        new_root = extended_schema.get_root_type(operation)
+        if old_root is None and new_root is not None:
+            changes.append(
+                SchemaExtensionChange(
+                    SchemaExtensionChangeKind.SCHEMA_OPERATION_ADDED,
+                    operation.value,
+                    None,
+                    new_root,
+                )
+            )
+            schema_level_changed = True
+        elif (
+            old_root is not None
+            and new_root is not None
+            and old_root.name != new_root.name
+        ):
+            changes.append(
+                SchemaExtensionChange(
+                    SchemaExtensionChangeKind.SCHEMA_REBUILT,
+                    operation.value,
+                    None,
+                    new_root,
+                )
+            )
+            schema_level_changed = True
+    if schema_level_changed:
+        changes.append(
+            SchemaExtensionChange(
+                SchemaExtensionChangeKind.SCHEMA_REBUILT,
+                "schema",
+                None,
+                extended_schema,
+            )
+        )
+
+    # Types introduced by type definitions: these are the new results.
+    for type_node in type_def_nodes:
+        name = type_node.name.value
+        new_type = extended_type_map.get(name)
+        if new_type is None:
+            continue
+        old_type = original_type_map.get(name)
+        if old_type is not None and new_type is not old_type:
+            # A definition re-declaring an existing type (only reachable with
+            # assume_valid); the extension build replaced the old type.
+            changes.append(
+                SchemaExtensionChange(
+                    SchemaExtensionChangeKind.TYPE_REBUILT, name, None, new_type
+                )
+            )
+            _append_member_changes(changes, name, new_type, old_type)
+        else:
+            changes.append(
+                SchemaExtensionChange(
+                    SchemaExtensionChangeKind.TYPE_ADDED, name, None, new_type
+                )
+            )
+            _append_member_changes(changes, name, new_type)
+
+    # Existing types targeted by type extensions: rebuilt copies plus the
+    # members genuinely added by the extension nodes.
+    for name in type_extensions_map:
+        old_type = original_type_map.get(name)
+        if old_type is None:
+            # The extension targets a type defined in the same document; it
+            # was already reported as part of the new type above.
+            continue
+        new_type = extended_type_map.get(name)
+        if new_type is None or new_type is old_type:
+            # Built-in types (introspection / specified scalars) are carried
+            # over unchanged and are not extended.
+            continue
+        changes.append(
+            SchemaExtensionChange(
+                SchemaExtensionChangeKind.TYPE_REBUILT, name, None, new_type
+            )
+        )
+        _append_member_changes(changes, name, new_type, old_type)
+
+    # Directives introduced by directive definitions.
+    original_directive_names = {directive.name for directive in schema.directives}
+    for directive_node in directive_def_nodes:
+        name = directive_node.name.value
+        if name in original_directive_names:
+            continue
+        directive = extended_schema.get_directive(name)
+        if directive is not None:
+            changes.append(
+                SchemaExtensionChange(
+                    SchemaExtensionChangeKind.DIRECTIVE_ADDED,
+                    name,
+                    None,
+                    directive,
+                )
+            )
+
+    # Existing directives are copied (and their argument types remapped) by
+    # the extension build, so each has a rebuilt counterpart.
+    for original_directive in schema.directives:
+        new_directive = extended_schema.get_directive(original_directive.name)
+        if new_directive is None or new_directive is original_directive:
+            continue
+        changes.append(
+            SchemaExtensionChange(
+                SchemaExtensionChangeKind.DIRECTIVE_REBUILT,
+                original_directive.name,
+                None,
+                new_directive,
+            )
+        )
+
+    return SchemaExtensionImpact(extended_schema, changes)
+
+
+def extend_schema_with_impact(
+    schema: GraphQLSchema,
+    document_ast: DocumentNode,
+    assume_valid: bool = False,
+    assume_valid_sdl: bool = False,
+) -> SchemaExtensionImpact:
+    """Extend a schema and read the impact of the extension.
+
+    This is :func:`extend_schema` with an impact report attached.  It
+    produces an isolated extended schema exactly like :func:`extend_schema`
+    (the original schema remains unaltered and repeated independent
+    extensions never interfere with each other), and returns a
+    :class:`SchemaExtensionImpact` whose ``schema`` attribute is the
+    extended schema and whose ``added`` and ``rebuilt`` lists enumerate the
+    new results and the rebuilt results of the extension.
+
+    Example::
+
+        impact = extend_schema_with_impact(schema, parse(extension_sdl))
+        extended_schema = impact.schema
+        impact.added_types      # new types defined by the document
+        impact.rebuilt_types    # original types copied into the new schema
+        for change in impact.added:
+            print(change.kind, change.parent, change.name)
+
+    Set ``assume_valid`` to ``True`` to assume the produced schema is valid
+    and ``assume_valid_sdl`` to ``True`` to assume the document is already a
+    valid SDL document; both are forwarded to :func:`extend_schema`.
+    """
+    extended_schema = extend_schema(
+        schema,
+        document_ast,
+        assume_valid=assume_valid,
+        assume_valid_sdl=assume_valid_sdl,
+    )
+    return analyze_schema_extension(schema, document_ast, extended_schema)
+
+
+def extend_schema_and_report(
+    schema: GraphQLSchema,
+    document_ast: DocumentNode,
+    assume_valid: bool = False,
+    assume_valid_sdl: bool = False,
+) -> Tuple[GraphQLSchema, SchemaExtensionImpact]:
+    """Extend a schema and return ``(extended_schema, impact)``.
+
+    See :func:`extend_schema_with_impact` for the full contract.  This
+    variant is convenient for callers that prefer tuple unpacking::
+
+        extended_schema, impact = extend_schema_and_report(schema, document)
+    """
+    impact = extend_schema_with_impact(
+        schema,
+        document_ast,
+        assume_valid=assume_valid,
+        assume_valid_sdl=assume_valid_sdl,
+    )
+    return impact.schema, impact
+
+
+# Descriptive aliases for callers that prefer a "changes" / "report" naming.
+extend_schema_with_changes = extend_schema_with_impact
+extend_schema_with_report = extend_schema_with_impact
+extend_schema_with_diff = extend_schema_with_impact
+get_schema_extension_impact = extend_schema_with_impact
+
+# Aliases for the report type itself.
+SchemaExtensionChanges = SchemaExtensionImpact
+SchemaExtensionReport = SchemaExtensionImpact

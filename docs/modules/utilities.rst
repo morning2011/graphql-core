@@ -39,6 +39,18 @@ Extend an existing GraphQLSchema from a parsed GraphQL Schema language AST:
 
 .. autofunction:: extend_schema
 
+Extend a schema and read the impact of the extension (the newly added and
+the rebuilt results):
+
+.. autofunction:: extend_schema_with_impact
+.. autofunction:: extend_schema_and_report
+.. autofunction:: analyze_schema_extension
+
+.. autoclass:: SchemaExtensionImpact
+   :members:
+.. autoclass:: SchemaExtensionChange
+.. autoclass:: SchemaExtensionChangeKind
+
 Sort a GraphQLSchema:
 
 .. autofunction:: lexicographic_sort_schema

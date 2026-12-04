@@ -23,7 +23,21 @@ from .build_client_schema import build_client_schema
 from .build_ast_schema import build_ast_schema, build_schema
 
 # Extend an existing GraphQLSchema from a parsed GraphQL Schema language AST.
-from .extend_schema import extend_schema
+from .extend_schema import (
+    SchemaExtensionChange,
+    SchemaExtensionChangeKind,
+    SchemaExtensionChanges,
+    SchemaExtensionImpact,
+    SchemaExtensionReport,
+    analyze_schema_extension,
+    extend_schema,
+    extend_schema_and_report,
+    extend_schema_with_changes,
+    extend_schema_with_diff,
+    extend_schema_with_impact,
+    extend_schema_with_report,
+    get_schema_extension_impact,
+)
 
 # Sort a GraphQLSchema.
 from .lexicographic_sort_schema import lexicographic_sort_schema
@@ -90,8 +104,14 @@ __all__ = [
     "DangerousChange",
     "DangerousChangeType",
     "IntrospectionQuery",
+    "SchemaExtensionChange",
+    "SchemaExtensionChangeKind",
+    "SchemaExtensionChanges",
+    "SchemaExtensionImpact",
+    "SchemaExtensionReport",
     "TypeInfo",
     "TypeInfoVisitor",
+    "analyze_schema_extension",
     "assert_valid_name",
     "ast_from_value",
     "ast_to_dict",
@@ -102,11 +122,17 @@ __all__ = [
     "concat_ast",
     "do_types_overlap",
     "extend_schema",
+    "extend_schema_and_report",
+    "extend_schema_with_changes",
+    "extend_schema_with_diff",
+    "extend_schema_with_impact",
+    "extend_schema_with_report",
     "find_breaking_changes",
     "find_dangerous_changes",
     "get_introspection_query",
     "get_operation_ast",
     "get_operation_root_type",
+    "get_schema_extension_impact",
     "is_equal_type",
     "is_type_sub_type_of",
     "is_valid_name_error",
